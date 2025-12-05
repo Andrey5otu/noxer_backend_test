@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from sqlalchemy import select
@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
 from ..db import async_session_maker
-from ..models import Product, Category, ProductCategory
+from ..models import Product, Category
 
 logger = logging.getLogger(__name__)
 
@@ -55,22 +55,42 @@ def _extract_old_price(item: Dict[str, Any]) -> Optional[float]:
 
 
 def _extract_main_image(item: Dict[str, Any]) -> Optional[str]:
-    """Пытаемся достать основную картинку."""
-    for key in ("main_image", "image", "imageUrl", "image_url"):
-        value = item.get(key)
-        if isinstance(value, str):
-            return value
+    """Пытаемся достать основную картинку товара."""
 
-    # Иногда картинки могут быть в массиве
+    # 1) сначала пробуем плоские поля на всякий случай
+    for key in ("main_image", "image", "imageUrl", "image_url", "Image_URL"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+
     images = item.get("images")
-    if isinstance(images, list) and images:
-        first = images[0]
-        if isinstance(first, str):
-            return first
-        if isinstance(first, dict):
-            for k in ("url", "image", "imageUrl"):
-                if k in first:
-                    return first[k]
+    if not isinstance(images, list) or not images:
+        return None
+
+    # 2) сначала ищем картинку с флагом MainImage = True
+    for img in images:
+        if not isinstance(img, dict):
+            continue
+        if img.get("MainImage") is True:
+            # у Noxer это поле называется Image_URL
+            for key in ("Image_URL", "image_url", "imageUrl", "url", "image"):
+                url = img.get(key)
+                if isinstance(url, str) and url.strip():
+                    return url.strip()
+
+    # 3) если флагов нет — берём первую картинку, где есть нормальный URL
+    for img in images:
+        if isinstance(img, dict):
+            for key in ("Image_URL", "image_url", "imageUrl", "url", "image"):
+                url = img.get(key)
+                if isinstance(url, str) and url.strip():
+                    return url.strip()
+
+    # 4) на самый крайний случай — если элементы списка просто строки
+    first = images[0]
+    if isinstance(first, str) and first.strip():
+        return first.strip()
+
     return None
 
 
@@ -104,35 +124,56 @@ def _extract_category_name(cat: Dict[str, Any]) -> Optional[str]:
 
 # ========== Основная логика обновления ==========
 
-async def fetch_from_api(
-    client: httpx.AsyncClient, url: str
-) -> List[Dict[str, Any]]:
+async def fetch_main_products_and_categories(
+    client: httpx.AsyncClient,
+    url: str,
+) -> Tuple[list[dict], list[dict]]:
     """
-    Запрос к стороннему API.
-    Возвращаем список товаров или пустой список.
+    Специальный загрузчик для on_main:
+    возвращает и товары, и категории.
     """
-    try:
-        resp = await client.get(url, timeout=20)
-        resp.raise_for_status()
-    except httpx.HTTPError as exc:
-        logger.error("Ошибка HTTP при запросе %s: %s", url, exc)
-        return []
+    resp = await client.get(url, timeout=20.0)
+    resp.raise_for_status()
+    data = resp.json()
 
-    try:
-        data = resp.json()
-    except ValueError:
-        logger.error("Не удалось распарсить JSON от %s", url)
-        return []
+    products: list[dict] = []
+    categories: list[dict] = []
 
-    # На случай, если API вернёт объект с ключом "items" и т.п.
+    # ожидаем dict с ключами products и categories
     if isinstance(data, dict):
-        for key in ("items", "data", "products", "results"):
-            if key in data and isinstance(data[key], list):
-                return data[key]
-        # Если это не список и не содержит список — возвращаем пустой
-        return []
+        raw_products = data.get("products") or []
+        if isinstance(raw_products, list):
+            products = raw_products
 
-    if isinstance(data, list):
+        raw_categories = data.get("categories") or []
+        if isinstance(raw_categories, list):
+            categories = raw_categories
+
+    # на всякий случай поддержим вариант, если придёт просто список
+    elif isinstance(data, list):
+        products = data
+
+    return products, categories
+
+
+async def fetch_products_only(
+    client: httpx.AsyncClient,
+    url: str,
+) -> list[dict]:
+    """
+    Универсальный загрузчик «только товаров» для /filter и других эндпоинтов.
+    """
+    resp = await client.get(url, timeout=20.0)
+    resp.raise_for_status()
+    data = resp.json()
+
+    if isinstance(data, dict):
+        for key in ("products", "items", "results"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return value
+        return []
+    elif isinstance(data, list):
         return data
 
     return []
@@ -227,9 +268,16 @@ async def sync_once() -> None:
     logger.info("Старт цикла синхронизации данных из внешнего API")
 
     async with httpx.AsyncClient() as client:
-        main_data, detailed_data = await asyncio.gather(
-            fetch_from_api(client, str(settings.PRODUCTS_ON_MAIN_URL)),
-            fetch_from_api(client, str(settings.PRODUCTS_FILTER_URL)),
+        # первый запрос возвращает (products, categories)
+        (main_data, _categories), detailed_data = await asyncio.gather(
+            fetch_main_products_and_categories(
+                client,
+                str(settings.PRODUCTS_ON_MAIN_URL),
+            ),
+            fetch_products_only(
+                client,
+                str(settings.PRODUCTS_FILTER_URL),
+            ),
         )
 
     async with async_session_maker() as session:
